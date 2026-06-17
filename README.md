@@ -82,8 +82,9 @@ Prevents automatic installation of the `PowerBGInfo` module. If the module is mi
 3. Creates or reuses `C:\ProgramData\PowerBGInfo`.
 4. Copies the current wallpaper to `BaseWallpaper.png`, or creates a black image if no wallpaper can be resolved.
 5. Copies the script into the configuration directory so the scheduled task can run a stable path.
-6. Registers a scheduled task running as `SYSTEM` at startup, at logon, and on a repeating interval unless that step is skipped.
+6. Registers a scheduled task for logged-on members of the local `Users` group at startup, at logon, and on a repeating interval unless that step is skipped.
 7. Builds the wallpaper overlay and applies it.
+8. When the installer itself runs as `SYSTEM`, starts the scheduled task once so the current interactive user can receive the overlay immediately.
 
 ## Files and Output
 
@@ -96,5 +97,6 @@ The script stores its working files under `C:\ProgramData\PowerBGInfo`:
 ## Notes
 
 - If you run the script without elevation, wallpaper generation still works, but scheduled task registration is skipped.
+- If you deploy the script as `SYSTEM`, the scheduled task is registered for interactive users rather than for the `SYSTEM` account so wallpaper changes land in the user session.
 - On first run, the script trusts `PSGallery` if the repository exists and is not already trusted.
 - Azure fields show `N/A` when the machine is not an Azure VM or the metadata endpoint is unavailable.
