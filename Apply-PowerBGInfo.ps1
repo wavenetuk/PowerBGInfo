@@ -223,7 +223,7 @@ function Register-PowerBGInfoScheduledTask {
 		New-ScheduledTaskTrigger -AtLogOn
 		New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $RefreshIntervalMinutes) -RepetitionDuration (New-TimeSpan -Days 3650)
 	)
-	$taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+	$taskPrincipal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Limited
 	$taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 
 	$registeredTask = Register-ScheduledTask -TaskName $TaskName -Action $taskAction -Trigger $taskTriggers -Principal $taskPrincipal -Settings $taskSettings -Description 'Refreshes and reapplies the PowerBGInfo wallpaper overlay.' -Force
@@ -234,6 +234,44 @@ function Register-PowerBGInfoScheduledTask {
 		ScriptPath = $publishedScriptPath
 		RefreshIntervalMinutes = $RefreshIntervalMinutes
 	}
+}
+
+function Test-PowerBGInfoScheduledTaskRegistration {
+	[CmdletBinding()]
+	[OutputType([bool])]
+	param(
+		[Parameter(Mandatory)]
+		[Microsoft.Management.Infrastructure.CimInstance]$ScheduledTask,
+
+		[Parameter(Mandatory)]
+		[string]$HostProcessPath,
+
+		[Parameter(Mandatory)]
+		[string]$TaskArguments
+	)
+
+	$hasExpectedAction = $false
+	foreach ($action in $ScheduledTask.Actions) {
+		if ($action.Execute -eq $HostProcessPath -and $action.Arguments -eq $TaskArguments) {
+			$hasExpectedAction = $true
+			break
+		}
+	}
+
+	if (-not $hasExpectedAction) {
+		return $false
+	}
+
+	$principal = $ScheduledTask.Principal
+	if ($null -eq $principal) {
+		return $false
+	}
+
+	$principalGroupId = [string]$principal.GroupId
+	$principalRunLevel = [string]$principal.RunLevel
+	$principalLogonType = [string]$principal.LogonType
+
+	return ($principalGroupId -eq 'Users' -or $principalGroupId -eq 'BUILTIN\Users') -and $principalRunLevel -eq 'Limited' -and $principalLogonType -eq 'Group'
 }
 
 # Update the task only when the current registration does not already point at this script and arguments.
@@ -273,20 +311,16 @@ function Sync-PowerBGInfoScheduledTask {
 	$taskArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $publishedScriptPath
 	$existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 
-	if ($existingTask) {
-		foreach ($action in $existingTask.Actions) {
-			if ($action.Execute -eq $hostProcessPath -and $action.Arguments -eq $taskArguments) {
-				return [pscustomobject]@{
-					Changed = $false
-					Skipped = $false
-					Reason = 'AlreadyRegistered'
-					TaskName = $existingTask.TaskName
-					TaskPath = $existingTask.TaskPath
-					ScriptPath = $publishedScriptPath
-				}
-			}
+	if ($existingTask -and (Test-PowerBGInfoScheduledTaskRegistration -ScheduledTask $existingTask -HostProcessPath $hostProcessPath -TaskArguments $taskArguments)) {
+		return [pscustomobject]@{
+			Changed = $false
+			Skipped = $false
+			Reason = 'AlreadyRegistered'
+			TaskName = $existingTask.TaskName
+			TaskPath = $existingTask.TaskPath
+			ScriptPath = $publishedScriptPath
 		}
-	}
+		}
 
 	$registeredTask = Register-PowerBGInfoScheduledTask -ScriptPath $publishedScriptPath -TaskName $TaskName -RefreshIntervalMinutes $RefreshIntervalMinutes -IsAdministrator $IsAdministrator -ConfigurationDirectory $ConfigurationDirectory
 
@@ -297,6 +331,28 @@ function Sync-PowerBGInfoScheduledTask {
 		TaskName = $registeredTask.TaskName
 		TaskPath = $registeredTask.TaskPath
 		ScriptPath = $registeredTask.ScriptPath
+	}
+}
+
+function Start-PowerBGInfoScheduledTask {
+	[CmdletBinding(SupportsShouldProcess)]
+	[OutputType([bool])]
+	param(
+		[Parameter(Mandatory)]
+		[string]$TaskName
+	)
+
+	if (-not $PSCmdlet.ShouldProcess($TaskName, 'Start scheduled task')) {
+		return $false
+	}
+
+	try {
+		Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+		return $true
+	}
+	catch {
+		Write-Verbose ("Unable to start scheduled task '{0}' immediately: {1}" -f $TaskName, $_.Exception.Message)
+		return $false
 	}
 }
 
@@ -460,6 +516,7 @@ function Get-InventoryData {
 
 # Main flow: prepare local assets, ensure the module is available, then refresh the wallpaper overlay.
 $isAdministrator = Test-IsAdministrator
+$isSystemContext = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem
 $configurationDirectory = Get-PowerBGInfoConfigurationDirectory
 $baseWallpaperPath = Initialize-PowerBGInfoBaseWallpaper -ConfigurationDirectory $configurationDirectory
 $publishedScriptPath = Resolve-PowerBGInfoScriptPath -ConfigurationDirectory $configurationDirectory
@@ -494,10 +551,6 @@ $bgInfoParameters = @{
 	WallpaperFit = 'Fill'
 }
 
-if ($isAdministrator) {
-	$bgInfoParameters.AllUsers = $true
-}
-
 New-BGInfo {
 	# Keep the hostname as the strongest accent so it anchors the block visually.
 	New-BGInfoValue -BuiltinValue Hostname -Color '#FFD166' -FontSize 34
@@ -510,3 +563,7 @@ New-BGInfo {
 	New-BGInfoValue -Name 'VM Size' -Value (Get-BGInfoDisplayValue $inventory.AzureVmSize)
 	New-BGInfoValue -Name 'Last Reboot' -Value (Get-BGInfoDisplayValue $inventory.LastReboot)
 } @bgInfoParameters
+
+if (-not $SkipScheduledTaskRegistration -and $scheduledTask -and -not $scheduledTask.Skipped -and ($scheduledTask.Changed -or $isSystemContext)) {
+	Start-PowerBGInfoScheduledTask -TaskName $scheduledTask.TaskName -Confirm:$false | Out-Null
+}
